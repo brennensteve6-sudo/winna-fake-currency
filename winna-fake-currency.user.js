@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Winna.com Fake Currency & Live Stats Modifier
 // @namespace    http://tampermonkey.net/
-// @version      2.11
+// @version      2.12
 // @description  Persistent fake USD balance + live stats (profit/wagered/wins/losses/graph) for winna.com. Vertical slice of the Stake "Visual Balance & Live Stats Modifier" adapted to winna's real architecture: parent shell on winna.com (api2.winna.com wallets) + originals games in games-prod.winna.com iframes (originals.winna.com /<game>/play). Bets are sent to the server as 0, real results come back, and amounts/balance are restored locally. Balance goes up on wins, down on losses.
 // @author       barcat89 (adapted from XaRTeCK's Stake.com Visual Balance & Live Stats Modifier, with AI assistance from Muse Ember)
 // @match        *://winna.com/*
@@ -139,6 +139,7 @@
                         lsSet(BALANCE_KEY, String(Math.max(0, d.balanceUSD)));
                     }
                     if (d.rates && typeof d.rates === 'object') setRates(d.rates);
+                    patchGameStore();
                 }
             }
         } catch (e) {}
@@ -167,6 +168,87 @@
                 }
             } catch (e) {}
         }, true);
+    }
+
+    // === GAME STORE VALIDATION PATCH ===
+    // Winna's shell now delivers wallet validation over a MessageChannel,
+    // which a window 'message' listener cannot rewrite. When the real balance
+    // and the fake balance disagree the store ends up with
+    // validationBalanceUnavailable = true, and its hasExceedBalanceLimit
+    // getter then treats ANY bet as too large ("Can't bet more than your
+    // balance"). Patch the game's Vuex store directly so bet validation runs
+    // against the fake balance.
+    let _gameStore = null, _gameEl = null, _mutWrapDone = false;
+    function getGameStore() {
+        try {
+            // Re-resolve when the app element changes (SPA remount / game swap),
+            // otherwise a cached store from an unmounted app is patched forever.
+            const el = document.getElementById('app') || document.body;
+            if (el && el === _gameEl && _gameStore && _gameStore.state) return _gameStore;
+            const app = el && el.__vue_app__;
+            const store = app && app.config.globalProperties && app.config.globalProperties.$store;
+            if (store && store.state) {
+                if (store !== _gameStore) { _gameStore = store; _mutWrapDone = false; }
+                _gameEl = el;
+                return store;
+            }
+        } catch (e) {}
+        return _gameStore;
+    }
+
+    // Belt and braces: wrap wallet-validation mutations so a validation
+    // update carrying the real (tiny) balance cannot mark the wallet
+    // unavailable again between interval ticks.
+    function wrapValidationMutations(store) {
+        if (_mutWrapDone) return;
+        try {
+            const muts = store._mutations;
+            if (!muts) return;
+            let matched = 0;
+            for (const key of Object.keys(muts)) {
+                if (!/validation/i.test(key)) continue;
+                const arr = muts[key];
+                if (!Array.isArray(arr)) continue;
+                for (let i = 0; i < arr.length; i++) {
+                    if (typeof arr[i] !== 'function' || arr[i].__winnaWrapped) continue;
+                    const orig = arr[i];
+                    const wrapped = function(payload) {
+                        try {
+                            if (payload && typeof payload === 'object') {
+                                const fakeStr = getFakeBalanceUSD().toFixed(2);
+                                payload.balance = fakeStr;
+                                if ('unavailable' in payload) payload.unavailable = false;
+                                if ('validation_unavailable' in payload) payload.validation_unavailable = false;
+                            }
+                        } catch (e) {}
+                        return orig.apply(this, arguments);
+                    };
+                    wrapped.__winnaWrapped = true;
+                    arr[i] = wrapped;
+                }
+                matched++;
+            }
+            if (matched) _mutWrapDone = true;
+        } catch (e) {}
+    }
+
+    function patchGameStore() {
+        if (!IS_GAME) return;
+        try {
+            const store = getGameStore();
+            if (!store) return;
+            wrapValidationMutations(store);
+            const s = store.state;
+            if (!s || !s.coin || !s.currency) return;
+            const fake = getFakeBalanceUSD();
+            const fakeStr = fake.toFixed(2);
+            if (Math.abs((parseFloat(s.balance) || 0) - fake) > 1e-9) s.balance = fakeStr;
+            if (s.validationBalance !== fakeStr) s.validationBalance = fakeStr;
+            s.validationBalanceCoin = s.coin;
+            s.validationBalanceCurrency = s.currency;
+            s.validationBalanceUnavailable = false;
+            s.validationBalanceWarningReason = null;
+        } catch (e) {}
     }
 
     // === STATS (parent, USD-denominated) ===
@@ -251,7 +333,7 @@
     // All amounts are USD-denominated (currency:"USD"). Server played the round
     // for real (we sent bet=0); restore fake amounts. Always rewrite balance —
     // even for zero bets — so the real balance never overwrites the fake one.
-    function rewritePlayResponse(data, betUSD, coinHint) {
+    function rewritePlayResponse(data, betUSD, coinHint, perBet) {
         if (!data || typeof data !== 'object') return null;
         betUSD = parseFloat(betUSD) || 0;
         let profitUSD;
@@ -286,11 +368,31 @@
         // Sending net profit there made it subtract the wager twice
         // (profit dropped 2x the bet on every loss). Send gross instead.
         if ('liveProfit' in data) data.liveProfit = profitUSD + betUSD;
+        // Restore the per-line wagers the request carried (zeroed before going
+        // to the server) so the game's bet history shows the real amounts.
+        const d = data.data;
+        if (d && typeof d === 'object') {
+            if (Array.isArray(perBet) && Array.isArray(d.bets) && d.bets.length === perBet.length) {
+                for (let i = 0; i < d.bets.length; i++) {
+                    if (!d.bets[i] || typeof d.bets[i] !== 'object') continue;
+                    const orig = perBet[i];
+                    if (orig > 0) d.bets[i].amount = (typeof d.bets[i].amount === 'string') ? String(orig) : orig;
+                }
+            } else if (Array.isArray(d.bets) && d.bets.length === 1 && betUSD > 0) {
+                const b = d.bets[0];
+                if (b && typeof b === 'object' && 'amount' in b) b.amount = (typeof b.amount === 'string') ? String(betUSD) : betUSD;
+            }
+            if (Array.isArray(d.lineBets) && d.lineBets.length > 0) {
+                if (Array.isArray(perBet) && perBet.length === d.lineBets.length) d.lineBets = perBet.slice();
+                else if (betUSD > 0 && d.lineBets.length === 1) d.lineBets[0] = betUSD;
+            }
+        }
         if (betUSD > 0) {
             const isWin = profitUSD >= 0;
             if (IS_GAME) postToParent({ type: 'bet-result', betUSD, profitUSD, isWin });
             else if (IS_PARENT) updateStatsAndHistoryUSD(betUSD, profitUSD, isWin);
         }
+        if (IS_GAME) patchGameStore();
         return data;
     }
 
@@ -313,14 +415,18 @@
         return null;
     }
 
-    // Zero the bet amount in a play request body; returns {body, betCoin, coin} or null.
+    // Zero the bet amount in a play request body; returns {body, betCoin, coin, perBet} or null.
     // NOTE: winna's game sends "bet" as a STRING (e.g. {"bet":"15.63",...}),
     // so accept numeric strings too and preserve the original type when zeroing.
+    // Keno Pro (and other multi-line originals) also list per-line amounts
+    // under data.bets[].amount; those must be zeroed too or the server rejects
+    // the request with "Invalid total bet amount" (top-level bet 0 vs sum > 0).
     function zeroBetInBody(bodyStr) {
         try {
             const obj = JSON.parse(bodyStr);
             if (!obj || typeof obj !== 'object') return null;
             let betCoin = 0;
+            let hadTop = false;
             for (const key of ['bet', 'amount', 'wager']) {
                 const v = obj[key];
                 let n = NaN;
@@ -328,15 +434,43 @@
                 else if (typeof v === 'string' && v.trim() !== '') n = parseFloat(v);
                 if (!isNaN(n) && n > 0) {
                     betCoin += n;
+                    hadTop = true;
                     obj[key] = (typeof v === 'string') ? '0' : 0;
                 }
             }
-            if (betCoin > 0) return { body: JSON.stringify(obj), betCoin, coin: obj.coin || obj.currency || null };
+            let perBet = null;
+            let subTotal = 0;
+            const d = obj.data;
+            if (d && typeof d === 'object') {
+                if (Array.isArray(d.bets)) {
+                    perBet = [];
+                    for (const item of d.bets) {
+                        if (!item || typeof item !== 'object') { perBet.push(0); continue; }
+                        const n = parseFloat(item.amount);
+                        if (!isNaN(n) && n > 0) {
+                            subTotal += n;
+                            item.amount = (typeof item.amount === 'string') ? '0' : 0;
+                            perBet.push(n);
+                        } else {
+                            perBet.push(0);
+                        }
+                    }
+                }
+                // Multi-line games (e.g. dice) send plain numeric line bets.
+                if (Array.isArray(d.lineBets)) {
+                    for (let i = 0; i < d.lineBets.length; i++) {
+                        const n = parseFloat(d.lineBets[i]);
+                        if (!isNaN(n) && n > 0) { subTotal += n; d.lineBets[i] = 0; }
+                    }
+                }
+            }
+            if (!hadTop && subTotal > 0) betCoin = subTotal;
+            if (betCoin > 0) return { body: JSON.stringify(obj), betCoin, coin: obj.coin || obj.currency || null, perBet };
         } catch (e) {}
         return null;
     }
 
-    function applyRewriteToJson(kind, json, pendingBet, coinHint) {
+    function applyRewriteToJson(kind, json, pendingBet, coinHint, perBet) {
         try {
             if (!json || typeof json !== 'object') return json;
             if (kind === 'wallets') return rewriteWallets(json);
@@ -344,7 +478,7 @@
             if (kind === 'origBalance') return rewriteOriginalsBalance(json);
             if (kind === 'gameData') return rewriteGameData(json);
             if (kind === 'play') {
-                const rewritten = rewritePlayResponse(json, pendingBet || 0, coinHint);
+                const rewritten = rewritePlayResponse(json, pendingBet || 0, coinHint, perBet);
                 return rewritten || json;
             }
         } catch (e) {}
@@ -409,7 +543,7 @@
                 const lw = this.__lw;
                 if (lw && lw.classified && lw.classified.kind === 'play' && typeof body === 'string') {
                     const z = zeroBetInBody(body);
-                    if (z) { lw.pendingBet = z.betCoin; lw.coinHint = z.coin; outBody = z.body; }
+                    if (z) { lw.pendingBet = z.betCoin; lw.coinHint = z.coin; lw.perBet = z.perBet || null; outBody = z.body; }
                 }
             } catch (e) {}
             return origSend.call(this, outBody);
@@ -419,13 +553,16 @@
             const lw = xhr.__lw;
             if (!lw || !lw.classified) return;
             if (xhr.__fakeText !== undefined || xhr.__fakeResponse !== undefined) return; // idempotent
+            // Never rewrite error responses: a rejected bet must not be counted
+            // as played or subtract from the fake balance.
+            if (xhr.status >= 400) return;
             let respType = '';
             try { respType = xhr.responseType || ''; } catch (e) {}
             if (respType === 'json') {
                 let obj = null;
                 try { obj = rGet ? rGet.call(xhr) : xhr.response; } catch (e) { return; }
                 if (!obj || typeof obj !== 'object') return;
-                const rewrittenObj = applyRewriteToJson(lw.classified.kind, obj, lw.pendingBet, lw.coinHint);
+                const rewrittenObj = applyRewriteToJson(lw.classified.kind, obj, lw.pendingBet, lw.coinHint, lw.perBet);
                 if (!rewrittenObj) return;
                 xhr.__fakeResponse = rewrittenObj;
                 try { xhr.__fakeText = JSON.stringify(rewrittenObj); } catch (e) {}
@@ -436,7 +573,7 @@
             if (typeof text !== 'string' || !text) return;
             let json;
             try { json = JSON.parse(text); } catch (e) { return; }
-            const rewritten = applyRewriteToJson(lw.classified.kind, json, lw.pendingBet, lw.coinHint);
+            const rewritten = applyRewriteToJson(lw.classified.kind, json, lw.pendingBet, lw.coinHint, lw.perBet);
             if (!rewritten) return;
             xhr.__fakeText = JSON.stringify(rewritten);
             xhr.__fakeResponse = xhr.__fakeText;
@@ -453,23 +590,24 @@
                 const classified = classify(urlStr);
                 if (!classified) return origFetch.apply(this, arguments);
 
-                let pendingBet = 0, coinHint = null, callInput = input, callInit = init;
+                let pendingBet = 0, coinHint = null, perBet = null, callInput = input, callInit = init;
                 if (classified.kind === 'play') {
                     let bodyStr = null;
                     if (init && typeof init.body === 'string') bodyStr = init.body;
                     if (bodyStr) {
                         const z = zeroBetInBody(bodyStr);
                         if (z) {
-                            pendingBet = z.betCoin; coinHint = z.coin;
+                            pendingBet = z.betCoin; coinHint = z.coin; perBet = z.perBet || null;
                             callInit = { ...init, body: z.body };
                         }
                     }
                 }
 
                 const response = await origFetch.call(this, callInput, callInit);
+                if (response.status >= 400) return response;
                 try {
                     const data = await response.clone().json();
-                    const rewritten = applyRewriteToJson(classified.kind, data, pendingBet, coinHint);
+                    const rewritten = applyRewriteToJson(classified.kind, data, pendingBet, coinHint, perBet);
                     return new Response(JSON.stringify(rewritten), {
                         status: response.status,
                         statusText: response.statusText,
@@ -1025,6 +1163,10 @@
         ensureWatermark();
         window.addEventListener('DOMContentLoaded', ensureWatermark);
         setInterval(ensureWatermark, 2000);
+        // Re-assert the fake validation balance against store resets caused by
+        // wallet sync/validation messages (see patchGameStore above).
+        setInterval(patchGameStore, 500);
+        window.addEventListener('DOMContentLoaded', () => { patchGameStore(); setTimeout(patchGameStore, 1500); setTimeout(patchGameStore, 4000); });
     }
 
 })();
