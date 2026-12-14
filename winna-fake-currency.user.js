@@ -1,7 +1,7 @@
-// ==UserScript==
+﻿// ==UserScript==
 // @name         Winna.com Fake Currency & Live Stats Modifier
 // @namespace    http://tampermonkey.net/
-// @version      2.12
+// @version      2.13
 // @description  Persistent fake USD balance + live stats (profit/wagered/wins/losses/graph) for winna.com. Vertical slice of the Stake "Visual Balance & Live Stats Modifier" adapted to winna's real architecture: parent shell on winna.com (api2.winna.com wallets) + originals games in games-prod.winna.com iframes (originals.winna.com /<game>/play). Bets are sent to the server as 0, real results come back, and amounts/balance are restored locally. Balance goes up on wins, down on losses.
 // @author       barcat89 (adapted from XaRTeCK's Stake.com Visual Balance & Live Stats Modifier, with AI assistance from Muse Ember)
 // @match        *://winna.com/*
@@ -16,6 +16,8 @@
 
 (function() {
     'use strict';
+
+    try { window.__winnaFakeVersion = '2.13'; } catch (e) {}
 
     const HOST = location.hostname;
     const IS_PARENT = HOST === 'winna.com' || HOST === 'www.winna.com';
@@ -331,8 +333,8 @@
     // originals.winna.com /<game>/play response:
     // {coin,status,multiplier,wager,profit,balance,data:{...},liveBet,liveProfit}
     // All amounts are USD-denominated (currency:"USD"). Server played the round
-    // for real (we sent bet=0); restore fake amounts. Always rewrite balance —
-    // even for zero bets — so the real balance never overwrites the fake one.
+    // for real (we sent bet=0); restore fake amounts. Always rewrite balance â€”
+    // even for zero bets â€” so the real balance never overwrites the fake one.
     function rewritePlayResponse(data, betUSD, coinHint, perBet) {
         if (!data || typeof data !== 'object') return null;
         betUSD = parseFloat(betUSD) || 0;
@@ -486,11 +488,13 @@
     }
 
     // === XHR INTERCEPTION (axios uses XHR; this is the critical path) ===
-    (function patchXHR() {
+    function patchXHR() {
         const XHR = window.XMLHttpRequest;
-        if (!XHR || XHR.__winnaPatched) return;
-        XHR.__winnaPatched = true;
+        if (!XHR) return;
         const proto = XHR.prototype;
+        // Self-heal: other scripts/extensions may wrap XHR after us and drop our
+        // body rewrite. Reinstall when our wrapper is no longer on top.
+        if (proto.send && proto.send.__winnaSend && proto.open && proto.open.__winnaOpen) return;
         const origOpen = proto.open;
         const origSend = proto.send;
 
@@ -519,7 +523,7 @@
             }
         } catch (e) {}
 
-        proto.open = function(method, url) {
+        function __winnaOpen(method, url) {
             try {
                 this.__lw = { method: String(method || 'GET').toUpperCase(), url: String(url || ''), classified: classify(String(url || '')) };
                 const xhr = this;
@@ -537,7 +541,7 @@
             return origOpen.apply(this, arguments);
         };
 
-        proto.send = function(body) {
+        function __winnaSend(body) {
             let outBody = body;
             try {
                 const lw = this.__lw;
@@ -547,7 +551,12 @@
                 }
             } catch (e) {}
             return origSend.call(this, outBody);
-        };
+        }
+        __winnaOpen.__winnaOpen = true;
+        __winnaSend.__winnaSend = true;
+        proto.open = __winnaOpen;
+        proto.send = __winnaSend;
+        try { XHR.__winnaPatched = true; } catch (e) {}
 
         function applyXhrRewrite(xhr, rtGetFn) {
             const lw = xhr.__lw;
@@ -578,10 +587,14 @@
             xhr.__fakeText = JSON.stringify(rewritten);
             xhr.__fakeResponse = xhr.__fakeText;
         }
-    })();
+    }
+    patchXHR();
+    // If another script wraps XHR after us (this happens with game bundles that
+    // install their own XHR shim), re-apply our wrapper on top.
+    setInterval(patchXHR, 2000);
 
     // === FETCH INTERCEPTION (secondary path) ===
-    (function patchFetch() {
+    function patchFetch() {
         const origFetch = window.fetch;
         if (!origFetch || origFetch.__winnaPatched) return;
         const patched = async function(input, init) {
@@ -618,7 +631,9 @@
         };
         patched.__winnaPatched = true;
         window.fetch = patched;
-    })();
+    }
+    patchFetch();
+    setInterval(patchFetch, 2000);
 
     // === PARENT-PAGE UI ===
     function fmtUSD(v) {
@@ -694,7 +709,7 @@
     // Clicking winna's real Withdraw button would hit the real API and fail
     // (the real balance is ~$0). Intercept it in the capture phase, deduct
     // the amount from the fake balance, close the modal and show a fake
-    // success toast — the UI behaves as if the withdrawal went through.
+    // success toast â€” the UI behaves as if the withdrawal went through.
     function showWithdrawToast(message, ok) {
         try {
             if (ok) {
@@ -769,7 +784,7 @@
     }
 
     function addressInput() {
-        // Winna's address field is a <textarea>, not an <input> — include both.
+        // Winna's address field is a <textarea>, not an <input> â€” include both.
         return [...document.querySelectorAll('input, textarea')].find(i => i.offsetParent !== null && isAddressInput(i)) || null;
     }
 
@@ -843,7 +858,7 @@
 
     function toUSDFromInput(dialog, input, btn) {
         // Winna's submit button label carries the USD total ("Withdraw
-        // $100.00") — trust that first. The amount field itself is entered
+        // $100.00") â€” trust that first. The amount field itself is entered
         // in USD (typing 0.16 with ETH payout selected showed a $0.16
         // button), so the raw value is the fallback.
         if (btn) {
@@ -1027,7 +1042,7 @@
             <div id="fake-balance-settings" style="padding:16px;margin-top:24px;border-top:2px solid #2f3c4c;color:#b0bdce;font-family:'Inter',sans-serif;">
               <div style="display:flex;flex-direction:column;gap:8px;max-width:420px;margin:0 auto;">
                 <div style="color:#fff;font-weight:700;text-align:center;">Visual Balance Modifier</div>
-                <p style="text-align:center;font-size:13px;margin:0;">Changes only the balance/stats you see. Bets are sent as 0 and results are restored locally — balance updates with wins/losses.</p>
+                <p style="text-align:center;font-size:13px;margin:0;">Changes only the balance/stats you see. Bets are sent as 0 and results are restored locally â€” balance updates with wins/losses.</p>
                 <input type="number" step="0.01" min="0" id="fake-balance-input-usd" value="${getFakeBalanceUSD().toFixed(2)}"
                        style="background-color:#1f2a38;border:1px solid #3c4a5c;color:white;border-radius:5px;padding:8px;width:100%;text-align:center;">
                 <div style="display:flex;gap:12px;justify-content:space-between;font-size:13px;">
@@ -1170,3 +1185,5 @@
     }
 
 })();
+
+
